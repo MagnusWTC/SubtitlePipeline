@@ -52,8 +52,8 @@ _ISO_TO_QWEN_LANGUAGE: dict[str, str] = {
 _QWEN_SUPPORTED = frozenset(_ISO_TO_QWEN_LANGUAGE.values())
 
 # Split on sentence-ending punctuation or long silence gaps
-_SENTENCE_END = re.compile(r"[。！？…!?]+$")
-_MAX_GAP_SECONDS = 1.5
+_SENTENCE_END = re.compile(r"(?:[。！？…!?]+|(?<!\d)\.)+$")
+_MAX_GAP_SECONDS = 0.8
 _SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?\.])\s*")
 _DTYPE_ALIASES = {
     "fp16": "float16",
@@ -87,25 +87,25 @@ def timestamps_to_segments(time_stamps: list[Any]) -> list[dict[str, Any]]:
         if buffer and (start - buffer[-1]["end"]) > _MAX_GAP_SECONDS:
             text = "".join(w["text"] for w in buffer).strip()
             if text:
-                segments.append({"start": seg_start, "end": buffer[-1]["end"], "text": text})
+                segments.append({"start": seg_start, "end": buffer[-1]["end"], "text": text, "words": buffer})
             buffer = []
             seg_start = None
 
         if seg_start is None:
             seg_start = start
-        buffer.append({"text": word, "end": end})
+        buffer.append({"word": word, "text": word, "start": start, "end": end})
 
         if _SENTENCE_END.search(word):
             text = "".join(w["text"] for w in buffer).strip()
             if text:
-                segments.append({"start": seg_start, "end": end, "text": text})
+                segments.append({"start": seg_start, "end": end, "text": text, "words": buffer})
             buffer = []
             seg_start = None
 
     if buffer and seg_start is not None:
         text = "".join(w["text"] for w in buffer).strip()
         if text:
-            segments.append({"start": seg_start, "end": buffer[-1]["end"], "text": text})
+            segments.append({"start": seg_start, "end": buffer[-1]["end"], "text": text, "words": buffer})
 
     return segments
 

@@ -16,6 +16,7 @@ from .providers import (
     create_llm_client,
     sanitize_diagnostic_data,
     sanitize_url,
+    public_diagnostics,
 )
 
 __all__ = [
@@ -36,4 +37,5 @@ __all__ = [
     "create_llm_client",
     "sanitize_diagnostic_data",
     "sanitize_url",
+    "public_diagnostics",
 ]

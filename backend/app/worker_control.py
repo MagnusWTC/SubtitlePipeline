@@ -14,7 +14,7 @@ from .store import Database
 
 logger = logging.getLogger(__name__)
 
-FORCED_CANCEL_STAGES = frozenset({"run_asr", "align_segments"})
+FORCED_CANCEL_STAGES = frozenset({"run_asr", "align_segments", "diarize"})
 DEFAULT_TERMINATION_GRACE_SECONDS = 3.0
 SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 

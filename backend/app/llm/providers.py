@@ -7,6 +7,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
+from email.utils import parsedate_to_datetime
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
@@ -103,6 +104,7 @@ _API_KEY_ASSIGNMENT_PATTERN = re.compile(
 )
 _BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}")
 _SK_KEY_PATTERN = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b", re.IGNORECASE)
+_HF_TOKEN_PATTERN = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -146,6 +148,7 @@ def _sanitize_string(value: str, secrets: tuple[str, ...]) -> str:
     sanitized = _API_KEY_ASSIGNMENT_PATTERN.sub(r"\1[REDACTED]", sanitized)
     sanitized = _BEARER_PATTERN.sub("Bearer [REDACTED]", sanitized)
     sanitized = _SK_KEY_PATTERN.sub("[REDACTED_API_KEY]", sanitized)
+    sanitized = _HF_TOKEN_PATTERN.sub("[REDACTED_TOKEN]", sanitized)
 
     def replace_url(match: re.Match[str]) -> str:
         candidate = match.group(0)
@@ -254,10 +257,13 @@ class LLMError(RuntimeError):
         details: dict[str, Any] | None = None,
         *,
         error_code: str = LLM_UNKNOWN_ERROR,
+        partial_text: str = "",
     ) -> None:
         super().__init__(message)
         self.error_code = str(error_code)
         self.details = sanitize_diagnostic_data(details or {})
+        # Never put generated text in diagnostics or exception messages.
+        self.partial_text = partial_text
 
     def with_context(self, **context: Any) -> "LLMError":
         self.details = sanitize_diagnostic_data({**self.details, **context})
@@ -299,7 +305,64 @@ def _llm_details(
 def _field(value: Any, name: str, default: Any = None) -> Any:
     if isinstance(value, Mapping):
         return value.get(name, default)
+    extra = getattr(value, "model_extra", None)
+    if isinstance(extra, Mapping) and name in extra:
+        return extra[name]
     return getattr(value, name, default)
+
+
+def _actual_keys(value: Any) -> set[str]:
+    if isinstance(value, Mapping):
+        return {str(key) for key in value}
+    fields = getattr(value, "model_fields_set", None)
+    extra = getattr(value, "model_extra", None)
+    return {str(key) for key in (fields if isinstance(fields, set) else vars(value) if hasattr(value, "__dict__") else ())} | (
+        {str(key) for key in extra} if isinstance(extra, Mapping) else set()
+    )
+
+
+def public_diagnostics(value: Any) -> Any:
+    """Exclude provider text/previews from logs and API diagnostics."""
+    blocked = {"body", "content", "text", "message", "exception_message", "input", "output", "prompt", "messages",
+               "reasoning", "reasoning_content", "thinking", "partial_text", "raw", "request_body", "response_body"}
+    if isinstance(value, Mapping):
+        return {str(key): public_diagnostics(item) for key, item in value.items()
+                if str(key).lower() not in blocked and not str(key).lower().endswith("_preview")}
+    if isinstance(value, list):
+        return [public_diagnostics(item) for item in value]
+    return sanitize_diagnostic_data(value)
+
+
+def _usage_counts(usage: Any) -> dict[str, int]:
+    result = {}
+    for source, target in (("prompt_tokens", "input_tokens"), ("input_tokens", "input_tokens"),
+                           ("completion_tokens", "output_tokens"), ("output_tokens", "output_tokens")):
+        count = _field(usage, source)
+        if isinstance(count, int) and not isinstance(count, bool):
+            result[target] = count
+    for name in ("completion_tokens_details", "output_tokens_details"):
+        count = _field(_field(usage, name), "reasoning_tokens")
+        if isinstance(count, int) and not isinstance(count, bool):
+            result["reasoning_tokens"] = count
+    return result
+
+
+def _response_failure(content: str, finish_reason: str | None, reasoning_chars: int, refusal: bool,
+                      invalid: bool = False, reasoning_tokens: int = 0) -> tuple[str, str] | None:
+    if refusal or finish_reason == "content_filter":
+        return "explicit_refusal", "翻译服务明确拒绝了本次请求，已停止自动重试"
+    if invalid:
+        return "invalid_response_shape", "翻译服务返回内容格式无效"
+    if finish_reason in {"length", "max_output_tokens", "max_tokens"}:
+        if content.strip():
+            return "truncated_answer", "翻译输出达到长度限制，仅恢复未完成部分"
+        if reasoning_chars or reasoning_tokens:
+            observed = f"推理 {reasoning_chars} 字" if reasoning_chars else f"推理 {reasoning_tokens} Token（未返回推理文本）"
+            return "reasoning_without_answer_at_limit", f"翻译输出达到长度限制，正文 0 字、{observed}"
+        return "empty_at_limit", "翻译输出达到长度限制，正文 0 字；未观测到推理内容，具体原因未知"
+    if not content.strip():
+        return "empty_after_stop", "翻译服务未返回文本内容"
+    return None
 
 
 def _elapsed_ms(started_at: float) -> float:
@@ -335,6 +398,19 @@ def _request_id_from_headers(headers: Any) -> str | None:
         headers,
         ("x-request-id", "request-id", "x-amzn-requestid", "x-correlation-id", "cf-ray"),
     )
+
+
+def _retry_after(headers: Any) -> float | None:
+    value = _header_value(headers, ("retry-after",))
+    if not value:
+        return None
+    try:
+        return min(max(float(value), 0), 60)
+    except (ValueError, TypeError):
+        try:
+            return min(max(parsedate_to_datetime(value).timestamp() - time.time(), 0), 60)
+        except (ValueError, TypeError, OverflowError):
+            return None
 
 
 def _exception_request_id(exc: BaseException) -> str | None:
@@ -385,6 +461,8 @@ def _openai_exception_to_error(
         "response_preview": _exception_preview(exc, api_key=api_key),
         "exception_type": type(exc).__name__,
         "elapsed_ms": _elapsed_ms(started_at),
+        "retryable": status_code not in {400, 401, 403, 404, 405, 422},
+        "retry_after_seconds": _retry_after(getattr(getattr(exc, "response", None), "headers", None)),
     }
     if isinstance(exc, openai.AuthenticationError) or status_code in {401, 403}:
         return LLMError(
@@ -437,11 +515,29 @@ def _check_cancelled(cancellation_check: CancellationCheck | None) -> None:
 
 
 class LLMClient:
+    max_output_tokens = 8192
+
     def complete(self, messages: list[LLMMessage], cancellation_check: CancellationCheck | None = None) -> str:
         raise NotImplementedError
 
     def resolved_base_url(self) -> str:
         raise NotImplementedError
+
+    def _finish_text(self, text: str, diagnostics: dict[str, Any], *, invalid: bool = False) -> str:
+        if (diagnostics.get("usage") or {}).get("reasoning_tokens", 0) > 0:
+            diagnostics["reasoning_present"] = True
+        self.last_diagnostics = public_diagnostics(diagnostics)
+        failure = _response_failure(text, diagnostics.get("finish_reason"), diagnostics.get("reasoning_chars", 0),
+                                    bool(diagnostics.get("refusal_present")), invalid,
+                                    (diagnostics.get("usage") or {}).get("reasoning_tokens", 0))
+        if failure:
+            kind, message = failure
+            diagnostics.update(failure_kind=kind, retryable=kind not in {"explicit_refusal", "invalid_response_shape"})
+            self.last_diagnostics = public_diagnostics(diagnostics)
+            raise LLMError(message, diagnostics, error_code=diagnostics.get("error_code", LLM_EMPTY_RESPONSE),
+                           partial_text=text if kind == "truncated_answer" else "")
+        self.last_diagnostics.pop("error_code", None)
+        return text
 
 
 def normalize_llm_type(value: str | None) -> str:
@@ -526,17 +622,22 @@ class OpenAICompatibleLLMClient(LLMClient):
         chunk_count = 0
         delta_keys: set[str] = set()
         refusal_present = False
-        refusal_preview = ""
         tool_call_count = 0
         tool_call_names: list[str] = []
         invalid_shape = False
         invalid_content_type: str | None = None
+        reasoning_chars = 0
+        empty_chunk_count = 0
+        first_content_ms: float | None = None
+        usage: dict[str, int] = {}
+        stream = None
+        self.last_diagnostics = {}
 
         try:
             stream = self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": item.role, "content": item.content} for item in messages],
-                max_tokens=8192,
+                max_tokens=self.max_output_tokens,
                 stream=True,
                 temperature=0.3,
                 frequency_penalty=1.2,
@@ -545,6 +646,7 @@ class OpenAICompatibleLLMClient(LLMClient):
             for chunk in stream:
                 _check_cancelled(cancellation_check)
                 chunk_count += 1
+                usage.update(_usage_counts(_field(chunk, "usage")))
                 if response_id is None:
                     candidate_id = _field(chunk, "id")
                     response_id = str(candidate_id) if candidate_id else None
@@ -564,21 +666,24 @@ class OpenAICompatibleLLMClient(LLMClient):
                 structure = delta if delta is not None else message
                 if structure is None:
                     continue
-                if isinstance(structure, Mapping):
-                    delta_keys.update(str(key) for key in structure.keys())
-                elif hasattr(structure, "__dict__"):
-                    delta_keys.update(str(key) for key in vars(structure).keys())
+                delta_keys.update(_actual_keys(structure))
                 content_value = _field(structure, "content")
+                reasoning_value = next((value for key in ("reasoning_content", "reasoning", "thinking")
+                                        if isinstance(value := _field(structure, key), str) and value), "")
+                reasoning_chars += len(reasoning_value)
+                if not content_value and not reasoning_value:
+                    empty_chunk_count += 1
                 if isinstance(content_value, str):
                     if content_value:
                         parts.append(content_value)
+                        if first_content_ms is None:
+                            first_content_ms = _elapsed_ms(started_at)
                 elif content_value is not None:
                     invalid_shape = True
                     invalid_content_type = type(content_value).__name__
                 refusal = _field(structure, "refusal")
                 if refusal:
                     refusal_present = True
-                    refusal_preview = _safe_preview(refusal, api_key=self.api_key, limit=REFUSAL_PREVIEW_LIMIT)
                 tool_calls = _field(structure, "tool_calls")
                 if isinstance(tool_calls, list):
                     tool_call_count += len(tool_calls)
@@ -612,12 +717,16 @@ class OpenAICompatibleLLMClient(LLMClient):
                 api_key=self.api_key,
                 started_at=started_at,
             ) from None
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    # Cleanup must not replace a cancellation or the provider error.
+                    pass
 
         content = "".join(parts)
-        if content:
-            _check_cancelled(cancellation_check)
-            return content
-
         error_code = LLM_INVALID_RESPONSE if invalid_shape or invalid_content_type else LLM_EMPTY_RESPONSE
         details = _llm_details(
             self.provider_name,
@@ -628,16 +737,22 @@ class OpenAICompatibleLLMClient(LLMClient):
             choices_count=choices_count,
             chunk_count=chunk_count,
             delta_keys=sorted(delta_keys),
+            actual_delta_keys=sorted(delta_keys),
             delta_content_chars=len(content),
+            content_chars=len(content),
+            reasoning_chars=reasoning_chars,
+            reasoning_present=reasoning_chars > 0 or usage.get("reasoning_tokens", 0) > 0,
+            empty_chunk_count=empty_chunk_count,
+            first_content_ms=first_content_ms,
+            usage=usage or None,
             invalid_content_type=invalid_content_type,
             refusal_present=refusal_present,
-            refusal_preview=refusal_preview or None,
             tool_call_count=tool_call_count,
             tool_call_names=sorted(set(tool_call_names)),
             elapsed_ms=_elapsed_ms(started_at),
         )
-        message = "翻译服务返回内容格式无效" if error_code == LLM_INVALID_RESPONSE else "翻译服务未返回文本内容"
-        raise LLMError(message, details, error_code=error_code)
+        _check_cancelled(cancellation_check)
+        return self._finish_text(content, details, invalid=bool(invalid_shape or invalid_content_type))
 
 
 class OpenAIResponsesLLMClient(LLMClient):
@@ -681,7 +796,7 @@ class OpenAIResponsesLLMClient(LLMClient):
                 model=self.model,
                 instructions=instructions or None,
                 input=input_text,
-                max_output_tokens=8192,
+                max_output_tokens=self.max_output_tokens,
                 temperature=0.3,
             )
         except (CancelledError, asyncio.CancelledError) as exc:
@@ -719,10 +834,6 @@ class OpenAIResponsesLLMClient(LLMClient):
                 "elapsed_ms": _elapsed_ms(started_at),
             }
         )
-        if content:
-            _check_cancelled(cancellation_check)
-            return content
-
         error_code = LLM_EMPTY_RESPONSE if structurally_valid else LLM_INVALID_RESPONSE
         diagnostics.update(
             _llm_details(
@@ -730,11 +841,12 @@ class OpenAIResponsesLLMClient(LLMClient):
                 self.model,
                 error_code=error_code,
                 finish_reason=diagnostics.get("incomplete_reason"),
-                response_preview=None if structurally_valid else _safe_preview(response, api_key=self.api_key),
+                content_chars=len(content),
+                usage=_usage_counts(_field(response, "usage")) or None,
             )
         )
-        message = "OpenAI Responses 翻译服务未返回文本内容" if structurally_valid else "OpenAI Responses 翻译服务返回内容格式无效"
-        raise LLMError(message, diagnostics, error_code=error_code)
+        _check_cancelled(cancellation_check)
+        return self._finish_text(content, diagnostics, invalid=not structurally_valid)
 
     def _response_diagnostics(self, response: Any) -> tuple[dict[str, Any], bool]:
         output = _field(response, "output", None)
@@ -743,10 +855,17 @@ class OpenAIResponsesLLMClient(LLMClient):
         content_block_types: list[str] = []
         refusal_present = False
         text_parts: list[str] = []
+        reasoning_chars = 0
         if isinstance(output, list):
             for item in output:
                 item_type = _field(item, "type")
                 output_item_types.append(str(item_type) if item_type else "unknown")
+                if item_type == "reasoning":
+                    for part in _field(item, "summary", []) or []:
+                        text = _field(part, "text", "")
+                        if isinstance(text, str):
+                            reasoning_chars += len(text)
+                    continue
                 content = _field(item, "content")
                 if content is None:
                     continue
@@ -763,8 +882,8 @@ class OpenAIResponsesLLMClient(LLMClient):
                         text_parts.append(part_text)
                     elif part_text is not None:
                         structurally_valid = False
-        incomplete_details = _plain_diagnostic(_field(response, "incomplete_details"))
-        incomplete_reason = incomplete_details.get("reason") if isinstance(incomplete_details, Mapping) else None
+        incomplete_reason = _field(_field(response, "incomplete_details"), "reason")
+        incomplete_details = {"reason": incomplete_reason} if incomplete_reason else None
         response_keys: list[str] = []
         if hasattr(response, "__dict__"):
             response_keys = sorted(str(key) for key in vars(response).keys())
@@ -779,6 +898,8 @@ class OpenAIResponsesLLMClient(LLMClient):
             "output_item_types": output_item_types,
             "content_block_types": content_block_types,
             "refusal_present": refusal_present,
+            "reasoning_chars": reasoning_chars,
+            "reasoning_present": reasoning_chars > 0,
             "response_keys": response_keys,
         }
         return diagnostics, structurally_valid
@@ -833,6 +954,8 @@ class JsonHttpLLMClient(LLMClient):
                 "upstream_body_truncated": len(raw_body) > UPSTREAM_PREVIEW_LIMIT,
                 "elapsed_ms": _elapsed_ms(started_at),
                 "exception_type": type(exc).__name__,
+                "retryable": status_code not in {400, 401, 403, 404, 405, 422},
+                "retry_after_seconds": _retry_after(getattr(exc, "headers", None)),
             }
             if status_code in {401, 403}:
                 details = _llm_details(self.provider_name, self.model, error_code=LLM_AUTH_ERROR, **common)
@@ -955,7 +1078,7 @@ class AnthropicLLMClient(JsonHttpLLMClient):
                 user_messages.append({"role": "user", "content": system_prompt})
         payload: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": 8192,
+            "max_tokens": self.max_output_tokens,
             "temperature": 0.3,
             "messages": user_messages,
         }
@@ -999,12 +1122,9 @@ class AnthropicLLMClient(JsonHttpLLMClient):
             elapsed_ms=_elapsed_ms(started_at),
         )
         text = "".join(text_parts)
-        if not structurally_valid:
-            raise LLMError("Anthropic 翻译服务返回内容格式无效", diagnostics, error_code=LLM_INVALID_RESPONSE)
-        if not text:
-            raise LLMError("Anthropic 翻译服务未返回文本内容", diagnostics, error_code=LLM_EMPTY_RESPONSE)
+        diagnostics["content_chars"] = len(text)
         _check_cancelled(cancellation_check)
-        return text
+        return self._finish_text(text, diagnostics, invalid=not structurally_valid)
 
 
 class OllamaLLMClient(JsonHttpLLMClient):
@@ -1030,6 +1150,7 @@ class OllamaLLMClient(JsonHttpLLMClient):
             "messages": [{"role": item.role, "content": item.content} for item in messages],
             "options": {
                 "temperature": 0.3,
+                "num_predict": self.max_output_tokens,
             },
         }
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
@@ -1058,16 +1179,12 @@ class OllamaLLMClient(JsonHttpLLMClient):
             response_preview=None if structurally_valid else _safe_preview(response, api_key=self.api_key),
             elapsed_ms=_elapsed_ms(started_at),
         )
-        if not structurally_valid:
-            raise LLMError("Ollama 翻译服务返回内容格式无效", diagnostics, error_code=LLM_INVALID_RESPONSE)
         content_text = content.strip() if isinstance(content, str) else ""
-        if not content_text:
-            raise LLMError("Ollama 翻译服务未返回文本内容", diagnostics, error_code=LLM_EMPTY_RESPONSE)
         _check_cancelled(cancellation_check)
-        return content_text
+        return self._finish_text(content_text, diagnostics, invalid=not structurally_valid)
 
 
-def create_llm_client(
+def _create_llm_client(
     llm_type: str | None,
     api_base_url: str,
     api_key: str,
@@ -1108,3 +1225,12 @@ def create_llm_client(
         timeout_seconds,
         provider_name="openai-compatible",
     )
+
+
+def create_llm_client(llm_type: str | None, api_base_url: str, api_key: str, model: str,
+                      timeout_seconds: int, max_output_tokens: int = 8192) -> LLMClient:
+    if isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int) or not 1 <= max_output_tokens <= 131072:
+        raise ValueError("translation.max_output_tokens 必须为 1–131072 的整数，并符合服务商模型上限")
+    client = _create_llm_client(llm_type, api_base_url, api_key, model, timeout_seconds)
+    client.max_output_tokens = max_output_tokens
+    return client

@@ -9,6 +9,8 @@ import { TaskDetailPage } from './TaskDetailPage'
 const apiMocks = vi.hoisted(() => ({
   getTask: vi.fn(),
   getTaskLogs: vi.fn(),
+  getTranslationDiagnosticPlan: vi.fn(),
+  runTranslationDiagnostic: vi.fn(),
 }))
 
 vi.mock('../api', () => apiMocks)
@@ -64,6 +66,8 @@ describe('TaskDetailPage log diagnostics', () => {
   beforeEach(() => {
     apiMocks.getTask.mockReset()
     apiMocks.getTaskLogs.mockReset()
+    apiMocks.getTranslationDiagnosticPlan.mockReset()
+    apiMocks.runTranslationDiagnostic.mockReset()
     apiMocks.getTask.mockResolvedValue(makeTask())
   })
 
@@ -120,5 +124,23 @@ describe('TaskDetailPage log diagnostics', () => {
     expect(screen.getByText('empty detail log')).toBeInTheDocument()
     expect(screen.getAllByText('无详情')).toHaveLength(2)
     expect(screen.queryByText('查看详情')).not.toBeInTheDocument()
+  })
+
+  it('sends real subtitles only after the user executes the previewed diagnostic', async () => {
+    const user = userEvent.setup()
+    apiMocks.getTaskLogs.mockResolvedValue(makeLogResponse([]))
+    apiMocks.getTranslationDiagnosticPlan.mockResolvedValue({
+      configuration_fingerprint: 'config-1', model: 'test-model', provider: 'openai-compatible',
+      endpoint: 'https://example.invalid', target_language: 'zh', start_index: 165, end_index: 179, requests: 1,
+    })
+    apiMocks.runTranslationDiagnostic.mockResolvedValue({ success: true, message: '诊断通过', details: { content_chars: 12 } })
+    renderPage()
+    await user.click(await screen.findByRole('button', { name: '预览失败批次诊断' }))
+    expect(await screen.findByText(/字幕编号 165–179/)).toBeInTheDocument()
+    expect(apiMocks.runTranslationDiagnostic).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '发送此批字幕诊断（1 次请求）' }))
+    expect(await screen.findByText('诊断通过')).toBeInTheDocument()
+    expect(apiMocks.runTranslationDiagnostic).toHaveBeenCalledTimes(1)
+    expect(apiMocks.runTranslationDiagnostic).toHaveBeenCalledWith('7', 'config-1')
   })
 })

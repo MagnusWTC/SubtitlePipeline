@@ -50,10 +50,21 @@ DEFAULT_CONFIG = {
         "vad_threshold": 0.5,
         # 对齐 Provider 选择
         "align_provider": "auto",  # auto | whisperx | qwen-forced | none
+        # 说话人分离（基于 WhisperX / pyannote）
+        "diarization_enabled": False,
+        "diarization_hf_token": "",
+        "diarization_model": "pyannote/speaker-diarization-community-1",
+        "diarization_min_speakers": 0,
+        "diarization_max_speakers": 0,
         # 高级配置（Provider 特定）
         "advanced": {
             "whisperx_align_extend": 2,
             "whisperx_compute_type": "auto",
+            "whisperx_chunk_size": 10,
+            "whisperx_batch_size": 16,
+            "whisperx_no_speech_threshold": 0.6,
+            "whisperx_initial_prompt": "",
+            "whisperx_filter_hallucinations": True,
             "faster_whisper_word_timestamps": False,
             "faster_whisper_compute_type": "auto",
             "anime_whisper_enhance_dialogue": True,
@@ -69,6 +80,15 @@ DEFAULT_CONFIG = {
         "target_languages": ["zh"],
         "max_retries": 2,
         "timeout_seconds": 30,
+        "max_output_tokens": 8192,
+        "chunk_size": 15,
+        "max_source_chars": 4000,
+        "max_requests_per_chunk": 8,
+        "max_split_depth": 4,
+        "concurrency": 1,
+        "skip_vocalization_llm": True,
+        "include_speaker_context": True,
+        "refusal_policy": "stop",  # stop | split_and_keep_source
         "llm_type": "openai-chat",
         "api_base_url": "https://api.openai.com",
         "api_key": "",
@@ -81,6 +101,10 @@ DEFAULT_CONFIG = {
         "bilingual_mode": "merge",
         "filename_template": "{stem}.forced.{lang}.srt",
         "source_language": "auto",
+        "single_speaker_display": True,
+        "pause_split_seconds": 0.4,
+        "max_subtitle_chars": 20,
+        "max_subtitle_duration": 6.0,
     },
     "mux": {
         "enabled": False,
@@ -100,6 +124,7 @@ STAGE_SEQUENCE = [
     "extract_audio",
     "run_asr",
     "align_segments",
+    "diarize",
     "text_process",
     "translate",
     "subtitle_render",

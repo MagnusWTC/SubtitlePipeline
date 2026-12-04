@@ -63,7 +63,7 @@ export function TasksPage() {
     try {
       const nextData = await getTasks(activeTab === 'all' ? undefined : activeTab, currentPage, PAGE_SIZE)
       setData(nextData)
-      const failedTasks = nextData.items.filter((task) => task.status === 'failed')
+      const failedTasks = nextData.items.filter((task) => ['failed', 'cancelled'].includes(task.status))
       if (failedTasks.length > 0) {
         const checkEntries = await Promise.all(
           failedTasks.map(async (task) => {
@@ -227,6 +227,7 @@ export function TasksPage() {
                     {['failed', 'cancelled', 'done'].includes(task.status) ? (
                       <>
                         <button
+                          title="从头重新执行会清理中间文件，并重新识别和翻译"
                           onClick={(event) => {
                             event.stopPropagation()
                             void handleAction(task.id, 'restart')
@@ -234,9 +235,10 @@ export function TasksPage() {
                         >
                           重新执行
                         </button>
-                        {task.status === 'failed' ? (
+                        {['failed', 'cancelled'].includes(task.status) ? (
                           <>
                             <button
+                              title="复用兼容的已验证译文，仅翻译缺失部分"
                               disabled={!resumeChecks[task.id]?.can_resume}
                               onClick={(event) => {
                                 event.stopPropagation()
@@ -246,6 +248,10 @@ export function TasksPage() {
                               继续执行
                             </button>
                             {resumeChecks[task.id] && !resumeChecks[task.id].can_resume ? <span className="muted">中间文件缺失</span> : null}
+                            {resumeChecks[task.id]?.verified_lines !== undefined ? <span className="muted">
+                              可复用 {resumeChecks[task.id].verified_lines} 条，待译 {resumeChecks[task.id].pending_lines} 条
+                            </span> : null}
+                            {resumeChecks[task.id]?.cache_reason === 'semantic_config_changed' ? <span className="muted">模型或提示词已变化，旧译文已隔离保留</span> : null}
                           </>
                         ) : null}
                       </>

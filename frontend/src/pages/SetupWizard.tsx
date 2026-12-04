@@ -1,3 +1,4 @@
+import { TranslationRequestFields } from '../components/TranslationRequestFields'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
@@ -47,6 +48,7 @@ export function SetupWizard({
   const [selectedModel, setSelectedModel] = useState('')
   const [loading, setLoading] = useState(true)
   const [testing, setTesting] = useState(false)
+  const [translationDiagnostics, setTranslationDiagnostics] = useState<Record<string, unknown> | null>(null)
   const [finishing, setFinishing] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -143,6 +145,7 @@ export function SetupWizard({
 
   const handleTest = async () => {
     setTesting(true)
+    setTranslationDiagnostics(null)
     try {
       const result = await testTranslation({
         enabled: config.translation.enabled,
@@ -151,9 +154,12 @@ export function SetupWizard({
         api_key: config.translation.api_key,
         model: config.translation.model,
         timeout_seconds: config.translation.timeout_seconds,
+        max_output_tokens: config.translation.max_output_tokens,
         target_language: config.translation.target_languages[0] || 'zh',
         content_type: config.translation.content_type,
+        custom_prompt: config.translation.custom_prompt,
       })
+      setTranslationDiagnostics(result.details || null)
       if (result.success) {
         setMessage(result.message)
         setError('')
@@ -467,6 +473,8 @@ export function SetupWizard({
                 }
               />
             </label>
+            <TranslationRequestFields config={config.translation} disabled={!config.translation.enabled}
+              onChange={(key, value) => setField('translation', key, value)} />
             <label>
               <span>内容类型</span>
               <select
@@ -488,8 +496,12 @@ export function SetupWizard({
             <button onClick={() => setStep(3)}>上一步</button>
             <div className="inline-actions">
               <button disabled={testing} onClick={() => void handleTest()}>
-                {testing ? '测试中…' : '测试连接'}
+                {testing ? '测试中…' : '测试连接（短文本）'}
               </button>
+              {translationDiagnostics ? <details className="log-details">
+                <summary>本次短文本测试诊断</summary>
+                <pre>{JSON.stringify(translationDiagnostics, null, 2)}</pre>
+              </details> : null}
               <button onClick={() => setStep(5)}>下一步</button>
             </div>
           </div>

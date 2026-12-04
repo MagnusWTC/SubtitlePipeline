@@ -107,7 +107,9 @@ class LLMDiagnosticsTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.error_code, LLM_EMPTY_RESPONSE)
         self.assertTrue(raised.exception.details["refusal_present"])
-        self.assertIn("cannot translate", raised.exception.details["refusal_preview"])
+        self.assertEqual(raised.exception.details["failure_kind"], "explicit_refusal")
+        self.assertFalse(raised.exception.details["retryable"])
+        self.assertNotIn("refusal_preview", raised.exception.details)
 
     @patch("app.llm.providers.OpenAI")
     def test_chat_tool_calls_without_content_are_diagnosed(self, mock_openai) -> None:

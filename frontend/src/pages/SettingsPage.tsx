@@ -1,3 +1,4 @@
+import { TranslationRequestFields } from '../components/TranslationRequestFields'
 ﻿import { ReactNode, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 
@@ -11,6 +12,7 @@ import {
   getModels,
   llmTypeOptions,
   ModelListResponse,
+  refusalPolicyOptions,
   retryModeOptions,
   sourceLanguageOptions,
   testTranslation,
@@ -250,6 +252,7 @@ export function SettingsPage() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [translationDiagnostics, setTranslationDiagnostics] = useState<Record<string, unknown> | null>(null)
   const [expanded, setExpanded] = useState<Record<string, boolean>>(initialExpandedState)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -462,6 +465,7 @@ export function SettingsPage() {
 
   const handleTestTranslation = async () => {
     setTesting(true)
+    setTranslationDiagnostics(null)
     try {
       const result = await testTranslation({
         enabled: config.translation.enabled,
@@ -470,10 +474,12 @@ export function SettingsPage() {
         api_key: config.translation.api_key,
         model: config.translation.model,
         timeout_seconds: config.translation.timeout_seconds,
+        max_output_tokens: config.translation.max_output_tokens,
         target_language: config.translation.target_languages[0] || 'zh',
         content_type: config.translation.content_type,
         custom_prompt: config.translation.custom_prompt,
       })
+      setTranslationDiagnostics(result.details || null)
       if (result.success) {
         setMessage(result.message)
         setError('')
@@ -655,6 +661,56 @@ export function SettingsPage() {
                 {currentProvider === 'whisperx' && (
                   <>
                     <label>
+                      <span>WhisperX 分块最大时长（秒）</span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="30"
+                        value={config.whisper.advanced.whisperx_chunk_size ?? 10}
+                        onChange={(event) => setField('whisper', 'advanced', { ...config.whisper.advanced, whisperx_chunk_size: Number(event.target.value) })}
+                      />
+                      <span className="muted">控制 VAD 单段语音最大合并时长，推荐 10–15 秒，可减少连续对话被打包成超长字幕。</span>
+                    </label>
+                    <label>
+                      <span>WhisperX 推理批次大小</span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="128"
+                        value={config.whisper.advanced.whisperx_batch_size ?? 16}
+                        onChange={(event) => setField('whisper', 'advanced', { ...config.whisper.advanced, whisperx_batch_size: Number(event.target.value) })}
+                      />
+                    </label>
+                    <label>
+                      <span>WhisperX 静音判定阈值（no_speech_threshold）</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        max="1"
+                        value={config.whisper.advanced.whisperx_no_speech_threshold ?? 0.6}
+                        onChange={(event) => setField('whisper', 'advanced', { ...config.whisper.advanced, whisperx_no_speech_threshold: Number(event.target.value) })}
+                      />
+                      <span className="muted">越低越严格过滤无声/纯 BGM 片段的误识别，默认 0.6。</span>
+                    </label>
+                    <label className="switch-row">
+                      <span>过滤 Whisper 常见幻觉词</span>
+                      <input
+                        type="checkbox"
+                        checked={config.whisper.advanced.whisperx_filter_hallucinations ?? true}
+                        onChange={(event) => setField('whisper', 'advanced', { ...config.whisper.advanced, whisperx_filter_hallucinations: event.target.checked })}
+                      />
+                    </label>
+                    <label className="pipeline-wide">
+                      <span>WhisperX 引导词（initial_prompt）</span>
+                      <input
+                        type="text"
+                        value={config.whisper.advanced.whisperx_initial_prompt ?? ''}
+                        placeholder="留空不使用；可填简短日语口语示例引导断句标点"
+                        onChange={(event) => setField('whisper', 'advanced', { ...config.whisper.advanced, whisperx_initial_prompt: event.target.value })}
+                      />
+                    </label>
+                    <label>
                       <span>WhisperX 对齐扩展时长</span>
                       <input type="number" value={config.whisper.advanced.whisperx_align_extend} onChange={(event) => setField('whisper', 'advanced', { ...config.whisper.advanced, whisperx_align_extend: Number(event.target.value) })} />
                     </label>
@@ -736,11 +792,16 @@ export function SettingsPage() {
 
         <StepCard
           index="03"
-          title="时间轴对齐"
-          description="根据当前 ASR Provider 和对齐模型状态决定是否精修时间戳。"
+          title="时间轴对齐与说话人分离"
+          description="精修词级时间戳，并可选启用 WhisperX 说话人分离按换人边界自动拆分对话。"
           statusLabel={alignStatus.label}
           tone={alignStatus.tone}
-          pills={[config.whisper.align_provider, `当前 ASR ${currentProvider}`, qwenAlignerInstalled ? 'Qwen 对齐已下载' : 'Qwen 对齐未下载']}
+          pills={[
+            config.whisper.align_provider,
+            config.whisper.diarization_enabled ? '说话人分离已启用' : '说话人分离未启用',
+            `当前 ASR ${currentProvider}`,
+            qwenAlignerInstalled ? 'Qwen 对齐已下载' : 'Qwen 对齐未下载',
+          ]}
           expanded={expanded.align}
           onToggle={() => toggleExpanded('align')}
           basicContent={(
@@ -755,6 +816,23 @@ export function SettingsPage() {
                   ))}
                 </select>
               </label>
+              <div className="field-block">
+                <label className="switch-row">
+                  <span>启用说话人分离（WhisperX / pyannote）</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(config.whisper.diarization_enabled)}
+                    onChange={(event) => {
+                      const checked = event.target.checked
+                      setField('whisper', 'diarization_enabled', checked)
+                      if (checked) {
+                        setExpanded((current) => ({ ...current, align: true }))
+                      }
+                    }}
+                  />
+                </label>
+                <span className="muted">自动识别不同说话人并在换人瞬间拆分字幕；需配合词级对齐使用。</span>
+              </div>
               <div className={`alert ${alignHint.level === 'warning' ? 'warning' : alignHint.level === 'success' ? 'success' : 'card-muted'}`}>
                 {alignHint.text}
                 {(config.whisper.align_provider === 'qwen-forced' || alignHint.level === 'warning') ? (
@@ -769,6 +847,57 @@ export function SettingsPage() {
                 <span className="muted">手动选择 WhisperX 时，也可以对非 WhisperX 的识别结果做二次时间轴对齐；`auto` 模式不会自动这样做。</span>
               </div>
             </div>
+          )}
+          advancedContent={(
+            <section className="advanced-section">
+              <div className={`field-grid ${config.whisper.diarization_enabled ? '' : 'disabled-section'}`}>
+                <label>
+                  <span>HuggingFace Token（HF_TOKEN）</span>
+                  <input
+                    type="password"
+                    disabled={!config.whisper.diarization_enabled}
+                    value={config.whisper.diarization_hf_token ?? ''}
+                    placeholder="留空则读取环境变量 HF_TOKEN 或本地挂载模型"
+                    onChange={(event) => setField('whisper', 'diarization_hf_token', event.target.value)}
+                  />
+                  <span className="muted">在线拉取 pyannote 门禁模型需提供已同意协议的 HF_TOKEN；本地挂载至 /models 时可留空。</span>
+                </label>
+                <label>
+                  <span>说话人分离模型</span>
+                  <input
+                    type="text"
+                    disabled={!config.whisper.diarization_enabled}
+                    value={config.whisper.diarization_model ?? 'pyannote/speaker-diarization-community-1'}
+                    placeholder="pyannote/speaker-diarization-community-1"
+                    onChange={(event) => setField('whisper', 'diarization_model', event.target.value)}
+                  />
+                  <span className="muted">支持 HuggingFace 模型 ID 或容器内本地路径（自动检索 /models 下的同名目录）。</span>
+                </label>
+                <label>
+                  <span>最少说话人数（0 = 自动）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="20"
+                    disabled={!config.whisper.diarization_enabled}
+                    value={config.whisper.diarization_min_speakers ?? 0}
+                    onChange={(event) => setField('whisper', 'diarization_min_speakers', Number(event.target.value))}
+                  />
+                </label>
+                <label>
+                  <span>最多说话人数（0 = 自动）</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="20"
+                    disabled={!config.whisper.diarization_enabled}
+                    value={config.whisper.diarization_max_speakers ?? 0}
+                    onChange={(event) => setField('whisper', 'diarization_max_speakers', Number(event.target.value))}
+                  />
+                  <span className="muted">固定双人对话场景可将最少/最多均设为 2，可显著减少同一人因情绪变化被拆成多个角色。</span>
+                </label>
+              </div>
+            </section>
           )}
         />
 
@@ -828,8 +957,12 @@ export function SettingsPage() {
                 />
               </div>
               <button disabled={testing || !config.translation.enabled} onClick={() => void handleTestTranslation()}>
-                {testing ? '测试中…' : '测试连接'}
+                {testing ? '测试中…' : '测试连接（短文本）'}
               </button>
+              {translationDiagnostics ? <details className="log-details">
+                <summary>本次短文本测试诊断</summary>
+                <pre>{JSON.stringify(translationDiagnostics, null, 2)}</pre>
+              </details> : null}
             </div>
           )}
           advancedContent={(
@@ -840,8 +973,55 @@ export function SettingsPage() {
                     <span>超时（秒）</span>
                     <input disabled={!config.translation.enabled} type="number" value={config.translation.timeout_seconds} onChange={(event) => setField('translation', 'timeout_seconds', Number(event.target.value))} />
                   </label>
+                  <TranslationRequestFields config={config.translation} disabled={!config.translation.enabled}
+                    onChange={(key, value) => setField('translation', key, value)} />
                   <label>
-                    <span>最大重试</span>
+                    <span>并发批次数（1–8）</span>
+                    <input
+                      disabled={!config.translation.enabled}
+                      type="number"
+                      min="1"
+                      max="8"
+                      value={config.translation.concurrency ?? 1}
+                      onChange={(event) => setField('translation', 'concurrency', Number(event.target.value))}
+                    />
+                    <span className="muted">同时翻译的批次数，遇限流时会自动降速；长视频推荐 2–4。</span>
+                  </label>
+                  <label>
+                    <span>审查 / 拒答处理策略</span>
+                    <select
+                      disabled={!config.translation.enabled}
+                      value={config.translation.refusal_policy ?? 'stop'}
+                      onChange={(event) => setField('translation', 'refusal_policy', event.target.value as AppConfig['translation']['refusal_policy'])}
+                    >
+                      {refusalPolicyOptions.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="muted">若某批台词触发模型审查，选“二分隔离”可自动拆出正常台词继续翻译，仅敏感单句保留原文。</span>
+                  </label>
+                  <label className="switch-row">
+                    <span>纯拟声词本地直译（省 Token）</span>
+                    <input
+                      disabled={!config.translation.enabled}
+                      type="checkbox"
+                      checked={config.translation.skip_vocalization_llm ?? true}
+                      onChange={(event) => setField('translation', 'skip_vocalization_llm', event.target.checked)}
+                    />
+                  </label>
+                  <label className="switch-row">
+                    <span>传入说话人上下文（[S1]/[S2]）</span>
+                    <input
+                      disabled={!config.translation.enabled}
+                      type="checkbox"
+                      checked={config.translation.include_speaker_context ?? true}
+                      onChange={(event) => setField('translation', 'include_speaker_context', event.target.checked)}
+                    />
+                  </label>
+                  <label>
+                    <span>瞬时故障重试（大于 0 时最多 1 次）</span>
                     <input disabled={!config.translation.enabled} type="number" value={config.translation.max_retries} onChange={(event) => setField('translation', 'max_retries', Number(event.target.value))} />
                   </label>
                   <label>
@@ -868,10 +1048,15 @@ export function SettingsPage() {
         <StepCard
           index="05"
           title="字幕输出"
-          description="定义双语策略与输出文件命名模板。"
+          description="定义双语策略、说话人切换显示与切分节奏、以及输出文件命名模板。"
           statusLabel={subtitleStatus.label}
           tone={subtitleStatus.tone}
-          pills={[config.subtitle.bilingual ? '双语' : '单语', config.subtitle.bilingual_mode, config.subtitle.filename_template]}
+          pills={[
+            config.subtitle.bilingual ? '双语' : '单语',
+            config.subtitle.single_speaker_display ? '单人独占切换' : '允许重叠',
+            config.subtitle.bilingual_mode,
+            config.subtitle.filename_template,
+          ]}
           expanded={expanded.subtitle}
           onToggle={() => toggleExpanded('subtitle')}
           basicContent={(
@@ -890,11 +1075,56 @@ export function SettingsPage() {
                   ))}
                 </select>
               </label>
+              <div className="field-block pipeline-wide">
+                <label className="switch-row">
+                  <span>单人独占即时切换（防同屏叠字）</span>
+                  <input
+                    type="checkbox"
+                    checked={config.subtitle.single_speaker_display ?? true}
+                    onChange={(event) => setField('subtitle', 'single_speaker_display', event.target.checked)}
+                  />
+                </label>
+                <span className="muted">下一位说话人开口时立刻隐藏前一条字幕，并禁止把不同说话人或相邻完整句拼接到同一屏。</span>
+              </div>
             </div>
           )}
           advancedContent={(
             <section className="advanced-section">
               <div className="field-grid">
+                <label>
+                  <span>停顿切分阈值（秒）</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="10"
+                    value={config.subtitle.pause_split_seconds ?? 0.4}
+                    onChange={(event) => setField('subtitle', 'pause_split_seconds', Number(event.target.value))}
+                  />
+                  <span className="muted">普通对话词间静音达到该时长时自动切分为新字幕（0 表示关闭）。</span>
+                </label>
+                <label>
+                  <span>单条建议最大字数</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="200"
+                    value={config.subtitle.max_subtitle_chars ?? 20}
+                    onChange={(event) => setField('subtitle', 'max_subtitle_chars', Number(event.target.value))}
+                  />
+                  <span className="muted">中日文按 1 字、英文约按 0.5 字计，达到阈值后在逗号或空格处提前切分（0 表示不限）。</span>
+                </label>
+                <label>
+                  <span>单条最大时长（秒）</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    max="30"
+                    value={config.subtitle.max_subtitle_duration ?? 6.0}
+                    onChange={(event) => setField('subtitle', 'max_subtitle_duration', Number(event.target.value))}
+                  />
+                </label>
                 <div className="field-block pipeline-wide">
                   <span className="field-label">文件名模板</span>
                   <input value={config.subtitle.filename_template} onChange={(event) => setField('subtitle', 'filename_template', event.target.value)} />

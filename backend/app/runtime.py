@@ -18,10 +18,12 @@ from .pipeline import (
     build_result_payload,
     cleanup_intermediates,
     cleanup_work_dir_intermediates,
+    diarize_segments,
     ensure_intermediates_dir,
     extract_audio,
     load_asr_result,
     load_aligned_segments,
+    load_diarized_segments,
     load_processed_segments,
     load_translations,
     mux_subtitle,
@@ -33,6 +35,7 @@ from .pipeline import (
     run_asr,
     save_aligned_segments,
     save_asr_result,
+    save_diarized_segments,
     save_processed_segments,
     save_translations,
     translate_segments,
@@ -47,7 +50,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".wmv", ".m4v"}
 logger = logging.getLogger(__name__)
 
 _MAX_DIAGNOSTIC_DEPTH = 4
-_MAX_DIAGNOSTIC_ITEMS = 20
+_MAX_DIAGNOSTIC_ITEMS = 64
 _MAX_DIAGNOSTIC_STRING = 300
 _SENSITIVE_DIAGNOSTIC_KEYS = {
     "api_key",
@@ -383,19 +386,23 @@ class WorkerService:
                 {"intermediates_dir": str(intermediates_dir)},
             )
         start_stage = normalize_stage_name(str(task["stage"]))
+        diarization_enabled = bool(snapshot.get("whisper", {}).get("diarization_enabled", False))
         audio_path: Path | None = None
         asr_result: dict[str, Any] | None = None
         aligned_segments: list[dict[str, Any]] | None = None
+        diarized_segments: list[dict[str, Any]] | None = None
         processed_segments: list[dict[str, Any]] | None = None
         translations: dict[str, list[str]] | None = None
         subtitle_paths: list[str] | None = None
         result_payload: dict[str, Any] | None = None
         if start_stage not in {"queued", "extract_audio"}:
             audio_path = resolve_audio_path(context)
-        if start_stage in {"align_segments", "text_process", "translate", "subtitle_render", "output_finalize", "mux"}:
+        if start_stage in {"align_segments", "diarize", "text_process", "translate", "subtitle_render", "output_finalize", "mux"}:
             asr_result = load_asr_result(context)
-        if start_stage in {"text_process", "translate", "subtitle_render", "output_finalize", "mux"}:
+        if start_stage in {"diarize", "text_process", "translate", "subtitle_render", "output_finalize", "mux"}:
             aligned_segments = load_aligned_segments(context)
+        if diarization_enabled and start_stage in {"text_process", "translate", "subtitle_render", "output_finalize", "mux"}:
+            diarized_segments = load_diarized_segments(context)
         if start_stage in {"translate", "subtitle_render", "output_finalize", "mux"}:
             processed_segments = load_processed_segments(context)
         if snapshot["translation"]["enabled"] and start_stage in {"subtitle_render", "output_finalize", "mux"}:
@@ -429,17 +436,41 @@ class WorkerService:
                 lambda: align_segments(context, asr_result, audio_path, self.model_cache, self.database),
             )
             save_aligned_segments(context, aligned_segments)
-        if start_stage in {"queued", "extract_audio", "run_asr", "align_segments", "text_process"}:
-            if aligned_segments is None:
+        if diarization_enabled and start_stage in {"queued", "extract_audio", "run_asr", "align_segments", "diarize"}:
+            if aligned_segments is None or audio_path is None:
+                raise PipelineError("缺少对齐结果，无法执行说话人分离")
+            diarized_segments = self._run_stage(
+                task_id,
+                "diarize",
+                50,
+                lambda: diarize_segments(
+                    context,
+                    aligned_segments,
+                    audio_path,
+                    self.model_cache,
+                    self.database,
+                    progress_callback=lambda current, total: self.database.update_task_stage(
+                        task_id,
+                        "diarize",
+                        50 + int(4 * current / max(total, 1)),
+                    ),
+                    cancel_token=cancel_token,
+                ),
+                cancel_token,
+            )
+            save_diarized_segments(context, diarized_segments)
+        if start_stage in {"queued", "extract_audio", "run_asr", "align_segments", "diarize", "text_process"}:
+            source_segments = diarized_segments if diarization_enabled else aligned_segments
+            if source_segments is None:
                 raise PipelineError("缺少对齐结果，无法继续执行文本处理")
             processed_segments = self._run_stage(
                 task["id"],
                 "text_process",
                 55,
-                lambda: process_text_segments(aligned_segments),
+                lambda: process_text_segments(source_segments, snapshot.get("subtitle")),
             )
             save_processed_segments(context, processed_segments)
-        if start_stage in {"queued", "extract_audio", "run_asr", "align_segments", "text_process", "translate"}:
+        if start_stage in {"queued", "extract_audio", "run_asr", "align_segments", "diarize", "text_process", "translate"}:
             if processed_segments is None:
                 raise PipelineError("缺少分段结果，无法继续执行")
             translations = self._run_stage(
@@ -459,7 +490,7 @@ class WorkerService:
                 cancel_token,
             )
             save_translations(context, translations)
-        if start_stage in {"queued", "extract_audio", "run_asr", "align_segments", "text_process", "translate", "subtitle_render"}:
+        if start_stage in {"queued", "extract_audio", "run_asr", "align_segments", "diarize", "text_process", "translate", "subtitle_render"}:
             if processed_segments is None:
                 raise PipelineError("缺少字幕渲染输入，无法继续执行")
             subtitle_paths = self._run_stage(
@@ -470,7 +501,7 @@ class WorkerService:
             )
         if audio_path is None or subtitle_paths is None:
             raise PipelineError("缺少最终输出所需产物")
-        if start_stage in {"queued", "extract_audio", "run_asr", "align_segments", "text_process", "translate", "subtitle_render", "output_finalize"}:
+        if start_stage in {"queued", "extract_audio", "run_asr", "align_segments", "diarize", "text_process", "translate", "subtitle_render", "output_finalize"}:
             result_payload = build_result_payload(context, audio_path, subtitle_paths, translations or {})
             self._run_stage(task["id"], "output_finalize", 100, lambda: write_stage_artifacts(context, result_payload))
         if result_payload is None:

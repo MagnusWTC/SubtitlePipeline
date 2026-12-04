@@ -68,6 +68,7 @@ export type TranslationContentType =
   | 'news'
 
 export type LLMType = 'openai-chat' | 'openai-responses' | 'openai-compatible' | 'anthropic' | 'lmstudio' | 'ollama'
+export type RefusalPolicy = 'stop' | 'split_and_keep_source'
 export type ASRProvider = 'whisperx' | 'faster-whisper' | 'anime-whisper' | 'qwen'
 export type AlignProvider = 'auto' | 'whisperx' | 'qwen-forced' | 'none'
 export type ModelProvider = ASRProvider | 'qwen-forced'
@@ -75,6 +76,11 @@ export type ModelProvider = ASRProvider | 'qwen-forced'
 export type AdvancedConfig = {
   whisperx_align_extend: number
   whisperx_compute_type: string
+  whisperx_chunk_size: number
+  whisperx_batch_size: number
+  whisperx_no_speech_threshold: number
+  whisperx_initial_prompt: string
+  whisperx_filter_hallucinations: boolean
   faster_whisper_word_timestamps: boolean
   faster_whisper_compute_type: string
   anime_whisper_enhance_dialogue: boolean
@@ -118,6 +124,11 @@ export type AppConfig = {
     vad_filter: boolean
     vad_threshold: number
     align_provider: AlignProvider
+    diarization_enabled: boolean
+    diarization_hf_token: string
+    diarization_model: string
+    diarization_min_speakers: number
+    diarization_max_speakers: number
     advanced: AdvancedConfig
   }
   translation: {
@@ -125,6 +136,15 @@ export type AppConfig = {
     target_languages: string[]
     max_retries: number
     timeout_seconds: number
+    max_output_tokens: number
+    chunk_size: number
+    max_source_chars: number
+    max_requests_per_chunk: number
+    max_split_depth: number
+    concurrency: number
+    skip_vocalization_llm: boolean
+    include_speaker_context: boolean
+    refusal_policy: RefusalPolicy
     llm_type: LLMType
     api_base_url: string
     api_key: string
@@ -137,6 +157,10 @@ export type AppConfig = {
     bilingual_mode: BilingualMode
     filename_template: string
     source_language: SourceLanguage
+    single_speaker_display: boolean
+    pause_split_seconds: number
+    max_subtitle_chars: number
+    max_subtitle_duration: number
   }
   mux: {
     enabled: boolean
@@ -196,6 +220,7 @@ export type TranslationTestPayload = {
   api_key: string
   model: string
   timeout_seconds: number
+  max_output_tokens?: number
   target_language?: string
   content_type?: TranslationContentType
   custom_prompt?: string
@@ -204,11 +229,26 @@ export type TranslationTestPayload = {
 export type TranslationTestResponse = {
   success: boolean
   message: string
+  details?: Record<string, unknown>
+}
+
+export type TranslationDiagnosticPlan = {
+  configuration_fingerprint: string
+  model: string
+  provider: string
+  endpoint: string
+  target_language: string
+  start_index: number
+  end_index: number
+  requests: number
 }
 
 export type ResumeCheckResponse = {
   can_resume: boolean
   missing: string[]
+  verified_lines?: number
+  pending_lines?: number
+  cache_reason?: string
 }
 
 export type BrowseDirectoryResponse = {
@@ -244,6 +284,11 @@ export const bilingualModeOptions: Array<{ value: BilingualMode; label: string }
 export const retryModeOptions: Array<{ value: RetryMode; label: string }> = [
   { value: 'restart', label: '从头重试' },
   { value: 'resume', label: '断点续传' },
+]
+
+export const refusalPolicyOptions: Array<{ value: RefusalPolicy; label: string }> = [
+  { value: 'stop', label: '立即停止任务（默认）' },
+  { value: 'split_and_keep_source', label: '二分隔离，仅敏感句保留原文并继续' },
 ]
 
 export const sourceLanguageOptions: Array<{ value: SourceLanguage; label: string }> = [
@@ -312,9 +357,19 @@ export const defaultAppConfig: AppConfig = {
     vad_filter: true,
     vad_threshold: 0.5,
     align_provider: 'auto',
+    diarization_enabled: false,
+    diarization_hf_token: '',
+    diarization_model: 'pyannote/speaker-diarization-community-1',
+    diarization_min_speakers: 0,
+    diarization_max_speakers: 0,
     advanced: {
       whisperx_align_extend: 2,
       whisperx_compute_type: 'auto',
+      whisperx_chunk_size: 10,
+      whisperx_batch_size: 16,
+      whisperx_no_speech_threshold: 0.6,
+      whisperx_initial_prompt: '',
+      whisperx_filter_hallucinations: true,
       faster_whisper_word_timestamps: false,
       faster_whisper_compute_type: 'auto',
       anime_whisper_enhance_dialogue: true,
@@ -330,6 +385,15 @@ export const defaultAppConfig: AppConfig = {
     target_languages: ['zh'],
     max_retries: 2,
     timeout_seconds: 30,
+    max_output_tokens: 8192,
+    chunk_size: 15,
+    max_source_chars: 4000,
+    max_requests_per_chunk: 8,
+    max_split_depth: 4,
+    concurrency: 1,
+    skip_vocalization_llm: true,
+    include_speaker_context: true,
+    refusal_policy: 'stop',
     llm_type: 'openai-chat',
     api_base_url: 'https://api.openai.com',
     api_key: '',
@@ -342,6 +406,10 @@ export const defaultAppConfig: AppConfig = {
     bilingual_mode: 'merge',
     filename_template: '{stem}.{lang}.srt',
     source_language: 'auto',
+    single_speaker_display: true,
+    pause_split_seconds: 0.4,
+    max_subtitle_chars: 20,
+    max_subtitle_duration: 6.0,
   },
   mux: {
     enabled: false,
@@ -435,6 +503,16 @@ export function browseDirectory(path?: string): Promise<BrowseDirectoryResponse>
 
 export function checkResumeFeasibility(taskId: number): Promise<ResumeCheckResponse> {
   return request<ResumeCheckResponse>(`/api/tasks/${taskId}/resume-check`)
+}
+
+export function getTranslationDiagnosticPlan(taskId: string): Promise<TranslationDiagnosticPlan> {
+  return request<TranslationDiagnosticPlan>(`/api/tasks/${taskId}/translation-diagnostic`)
+}
+
+export function runTranslationDiagnostic(taskId: string, configuration_fingerprint: string): Promise<TranslationTestResponse> {
+  return request<TranslationTestResponse>(`/api/tasks/${taskId}/translation-diagnostic`, {
+    method: 'POST', body: JSON.stringify({ configuration_fingerprint }),
+  })
 }
 
 export function getSystemStatus(): Promise<SystemStatus> {

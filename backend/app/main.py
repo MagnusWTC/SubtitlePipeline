@@ -9,9 +9,9 @@ from fastapi import FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from .llm import sanitize_diagnostic_data
+from .llm import sanitize_diagnostic_data, public_diagnostics, sanitize_url
 from .logging_utils import setup_logging
 from .model_manager import (
     DEFAULT_PROVIDER,
@@ -21,7 +21,10 @@ from .model_manager import (
     normalize_provider_name,
     resolve_model_name,
 )
-from .pipeline import PipelineError, check_resume_feasibility, get_translation_provider
+from .pipeline import (PipelineError, TaskContext, TranslationChunk, ChunkLine, build_chunk_user_message,
+                       build_translation_prompt, check_resume_feasibility, get_translation_provider,
+                       load_processed_segments, parse_chunk_output, validate_translation_lines, translation_resume_summary)
+from .translation_cache import digest
 from .runtime import ScannerService, WorkerService
 from .store import Database
 from .worker_control import FORCED_CANCEL_STAGES, request_forced_worker_shutdown
@@ -63,10 +66,15 @@ class TranslationTestRequest(BaseModel):
     api_base_url: str = ""
     api_key: str = ""
     model: str = ""
-    timeout_seconds: int = 30
+    timeout_seconds: int = Field(default=30, ge=1, le=3600)
+    max_output_tokens: int = Field(default=8192, ge=1, le=131072)
     target_language: str = "zh"
     content_type: str = "general"
     custom_prompt: str = ""
+
+
+class TranslationDiagnosticRequest(BaseModel):
+    configuration_fingerprint: str
 
 
 class SetupCompleteRequest(BaseModel):
@@ -254,7 +262,7 @@ def create_app() -> FastAPI:
         task = database.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="task not found")
-        return check_resume_feasibility(task)
+        return {**check_resume_feasibility(task), **translation_resume_summary(task, database.get_config())}
 
     @app.get("/api/tasks/{task_id}/logs")
     def get_task_logs(
@@ -285,7 +293,7 @@ def create_app() -> FastAPI:
         payload = request.model_dump(exclude_none=True)
         try:
             return database.update_config(payload)
-        except KeyError as exc:
+        except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/browse")
@@ -355,15 +363,90 @@ def create_app() -> FastAPI:
                         "api_key": request.api_key,
                         "model": request.model,
                         "timeout_seconds": request.timeout_seconds,
+                        "max_output_tokens": request.max_output_tokens,
                         "content_type": request.content_type,
                         "custom_prompt": request.custom_prompt,
                     }
                 }
             )
-            provider.translate_batch(["connection check"], request.target_language)
+            chunk = TranslationChunk(0, [], [ChunkLine(0, "connection check")], [], False)
+            content = provider._request_translation(
+                build_translation_prompt(request.target_language, request.content_type, request.custom_prompt),
+                build_chunk_user_message(chunk), target_language=request.target_language, chunk=chunk,
+            )
+            parsed = parse_chunk_output(content, [0], ["connection check"])
+            validate_translation_lines([{"text": "connection check"}], parsed, request.target_language)
         except Exception as exc:
-            return {"success": False, "message": str(exc)}
-        return {"success": True, "message": "翻译服务连接成功"}
+            return {"success": False, "message": str(sanitize_diagnostic_data(str(exc))),
+                    "details": public_diagnostics(getattr(exc, "details", {}))}
+        return {"success": True, "message": "翻译服务连接成功（仅验证本次短文本请求）",
+                "details": public_diagnostics(getattr(provider.client, "last_diagnostics", {}))}
+
+    def diagnostic_context(task_id: int) -> tuple[dict[str, Any], TranslationChunk, str, str]:
+        database = get_database(app)
+        task = database.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="task not found")
+        if task["status"] in {"processing", "pending"}:
+            raise HTTPException(status_code=409, detail="请等待任务停止后再诊断失败批次")
+        config = database.get_config()
+        if not config["translation"]["enabled"]:
+            raise HTTPException(status_code=400, detail="请先启用翻译")
+        snapshot = task.get("config_snapshot") or config
+        context = TaskContext(task_id, task["file_path"], snapshot,
+                              Path(snapshot["processing"]["work_dir"]) / str(task_id))
+        try:
+            segments = load_processed_segments(context)
+        except (OSError, ValueError, TypeError, PipelineError) as exc:
+            raise HTTPException(status_code=400, detail="缺少可诊断的字幕中间文件") from exc
+        logs = database.get_logs(task_id, page=1, page_size=200).items
+        failure = next((item["details"] for item in logs if isinstance(item.get("details"), dict)
+                        and item["details"].get("error_code") and "chunk_start_index" in item["details"]), None)
+        if not failure:
+            raise HTTPException(status_code=404, detail="未找到包含字幕编号的失败记录")
+        start, end = failure["chunk_start_index"], failure.get("chunk_end_index", failure["chunk_start_index"])
+        if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start <= end < len(segments):
+            raise HTTPException(status_code=400, detail="失败批次编号与当前字幕文件不匹配")
+        languages = config["translation"]["target_languages"]
+        target = str(failure.get("target_language") or (languages[0] if languages else ""))
+        if not target:
+            raise HTTPException(status_code=400, detail="请先设置目标语言")
+        chunk = TranslationChunk(start,
+            [ChunkLine(i, str(segments[i]["text"])) for i in range(max(0, start - 5), start)],
+            [ChunkLine(i, str(segments[i]["text"])) for i in range(start, end + 1)],
+            [ChunkLine(i, str(segments[i]["text"])) for i in range(end + 1, min(len(segments), end + 6))], True)
+        fingerprint = digest({"task_id": task_id, "config": config["translation"], "source": [s["text"] for s in segments],
+                              "range": [start, end], "target": target})
+        return config, chunk, target, fingerprint
+
+    @app.get("/api/tasks/{task_id}/translation-diagnostic")
+    def translation_diagnostic_plan(task_id: int) -> dict[str, Any]:
+        config, chunk, target, fingerprint = diagnostic_context(task_id)
+        translation = config["translation"]
+        return {"configuration_fingerprint": fingerprint, "model": translation["model"],
+                "provider": translation["llm_type"], "endpoint": sanitize_url(translation["api_base_url"]),
+                "target_language": target, "start_index": chunk.main_segments[0].index,
+                "end_index": chunk.main_segments[-1].index, "requests": 1}
+
+    @app.post("/api/tasks/{task_id}/translation-diagnostic")
+    def run_translation_diagnostic(task_id: int, request: TranslationDiagnosticRequest) -> dict[str, Any]:
+        config, chunk, target, fingerprint = diagnostic_context(task_id)
+        if fingerprint != request.configuration_fingerprint:
+            raise HTTPException(status_code=409, detail="配置或字幕已变化，请重新预览诊断请求")
+        translation = config["translation"]
+        try:
+            provider = get_translation_provider(config)
+            content = provider._request_translation(
+                build_translation_prompt(target, translation.get("content_type", "general"), translation.get("custom_prompt", "")),
+                build_chunk_user_message(chunk), target_language=target, chunk=chunk,
+            )
+            parsed = parse_chunk_output(content, [line.index for line in chunk.main_segments], [line.text for line in chunk.main_segments])
+            validate_translation_lines([{"text": line.text} for line in chunk.main_segments], parsed, target)
+        except Exception as exc:
+            return {"success": False, "message": str(sanitize_diagnostic_data(str(exc))),
+                    "details": public_diagnostics(getattr(exc, "details", {}))}
+        return {"success": True, "message": "本次失败批次诊断通过（未修改任务或译文缓存）",
+                "details": public_diagnostics(getattr(provider.client, "last_diagnostics", {}))}
 
     @app.get("/api/models")
     def list_models() -> dict[str, Any]:

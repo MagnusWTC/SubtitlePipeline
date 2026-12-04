@@ -97,16 +97,23 @@ class FasterWhisperProvider(ASRProvider):
             language=language,
             beam_size=self.beam_size,
             vad_filter=self.vad_filter,
-            vad_parameters={"threshold": self.vad_threshold},
+            vad_parameters={
+                "threshold": self.vad_threshold,
+                "min_silence_duration_ms": 600,
+                "max_speech_duration_s": 12,
+            },
             word_timestamps=self.word_timestamps,
         )
-        normalized = [
-            {
+        normalized = []
+        for segment in segments:
+            item = {
                 "start": float(segment.start),
                 "end": float(segment.end),
                 "text": str(segment.text).strip(),
             }
-            for segment in segments
-        ]
+            if self.word_timestamps and getattr(segment, "words", None):
+                item["words"] = [{"word": word.word, "start": word.start, "end": word.end,
+                                  "score": getattr(word, "probability", 1.0)} for word in segment.words]
+            normalized.append(item)
         detected_language = getattr(info, "language", language or "auto")
         return {"segments": normalized, "language": str(detected_language)}

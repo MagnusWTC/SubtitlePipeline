@@ -7,6 +7,7 @@ from typing import Any
 from ..exceptions import PipelineError
 from ..helpers import get_models_root
 from ..providers.qwen import normalize_qwen_language, timestamps_to_segments
+from ..quality import alignment_issues, offset_segments, same_dialogue
 
 logger = logging.getLogger(__name__)
 
@@ -24,15 +25,8 @@ def _segment_window(segment: dict[str, Any]) -> tuple[float, float]:
 
 
 def _offset_segments(segments: list[dict[str, Any]], offset: float) -> list[dict[str, Any]]:
-    return [
-        {
-            "start": max(0.0, float(segment.get("start", 0.0)) + offset),
-            "end": max(0.0, float(segment.get("end", 0.0)) + offset),
-            "text": str(segment.get("text", "")).strip(),
-        }
-        for segment in segments
-        if str(segment.get("text", "")).strip()
-    ]
+    duration = max((float(segment["end"]) for segment in segments), default=0.0)
+    return offset_segments(segments, offset, duration)
 
 
 def _load_audio_slice(audio_path: Path, start: float, end: float) -> tuple[Any, int]:
@@ -114,7 +108,7 @@ class QwenForcedAligner:
                 results = model.align(audio=audio_input, text=text, language=qwen_language)
                 aligned_items = results[0] if results else []
                 normalized = timestamps_to_segments(aligned_items)
-                if normalized:
+                if normalized and same_dialogue([segment], normalized) and not any(alignment_issues(item) for item in normalized):
                     aligned_segments.extend(_offset_segments(normalized, window_start))
                     continue
             except Exception as exc:
@@ -128,6 +122,8 @@ class QwenForcedAligner:
                     "start": fallback_start,
                     "end": fallback_end,
                     "text": text,
+                    "alignment_issues": ["unverified_alignment"],
+                    "timing_source": "asr_fallback",
                 }
             )
 

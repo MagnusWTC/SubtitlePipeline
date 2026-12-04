@@ -18,6 +18,7 @@ from .pipeline import (
     cleanup_intermediates,
     cleanup_work_dir_intermediates,
     normalize_stage_name,
+    migrate_legacy_translation_checkpoint,
 )
 
 
@@ -80,12 +81,62 @@ def _normalize_align_provider(value: Any) -> str:
     return normalized if normalized in supported else "auto"
 
 
-def _migrate_whisper_config_dict(whisper_config: dict[str, Any]) -> None:
+def _migrate_whisper_config_dict(whisper_config: dict[str, Any], default_advanced: dict[str, Any] | None = None) -> None:
     if "align_provider" in whisper_config:
         whisper_config["align_provider"] = _normalize_align_provider(whisper_config.get("align_provider"))
     elif "align_method" in whisper_config:
         whisper_config["align_provider"] = _normalize_legacy_align_method(whisper_config.get("align_method"))
     whisper_config.pop("align_method", None)
+    if default_advanced is not None:
+        stored_advanced = whisper_config.get("advanced")
+        if isinstance(stored_advanced, dict):
+            whisper_config["advanced"] = {**default_advanced, **stored_advanced}
+        else:
+            whisper_config["advanced"] = dict(default_advanced)
+
+
+def _validate_dialogue_settings(payload: dict[str, Any], current: dict[str, Any]) -> None:
+    whisper_update = payload.get("whisper")
+    if isinstance(whisper_update, dict):
+        merged_whisper = {**current.get("whisper", {}), **whisper_update}
+        for key in ("diarization_min_speakers", "diarization_max_speakers"):
+            if key in whisper_update:
+                value = whisper_update[key]
+                if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 20:
+                    raise ValueError(f"whisper.{key} 必须为 0–20 的整数")
+        min_speakers = int(merged_whisper.get("diarization_min_speakers", 0) or 0)
+        max_speakers = int(merged_whisper.get("diarization_max_speakers", 0) or 0)
+        if min_speakers > 0 and max_speakers > 0 and min_speakers > max_speakers:
+            raise ValueError("whisper.diarization_min_speakers 不能大于 whisper.diarization_max_speakers")
+        advanced_update = whisper_update.get("advanced")
+        if isinstance(advanced_update, dict):
+            if "whisperx_chunk_size" in advanced_update:
+                chunk_size = advanced_update["whisperx_chunk_size"]
+                if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not 1 <= chunk_size <= 30:
+                    raise ValueError("whisper.advanced.whisperx_chunk_size 必须为 1–30 的整数")
+            if "whisperx_batch_size" in advanced_update:
+                batch_size = advanced_update["whisperx_batch_size"]
+                if isinstance(batch_size, bool) or not isinstance(batch_size, int) or not 1 <= batch_size <= 128:
+                    raise ValueError("whisper.advanced.whisperx_batch_size 必须为 1–128 的整数")
+            if "whisperx_no_speech_threshold" in advanced_update:
+                threshold = advanced_update["whisperx_no_speech_threshold"]
+                if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0.0 <= float(threshold) <= 1.0:
+                    raise ValueError("whisper.advanced.whisperx_no_speech_threshold 必须为 0–1 之间的数值")
+
+    subtitle_update = payload.get("subtitle")
+    if isinstance(subtitle_update, dict):
+        if "pause_split_seconds" in subtitle_update:
+            value = subtitle_update["pause_split_seconds"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= float(value) <= 10:
+                raise ValueError("subtitle.pause_split_seconds 必须为 0–10 之间的数值")
+        if "max_subtitle_chars" in subtitle_update:
+            value = subtitle_update["max_subtitle_chars"]
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 200:
+                raise ValueError("subtitle.max_subtitle_chars 必须为 0–200 的整数")
+        if "max_subtitle_duration" in subtitle_update:
+            value = subtitle_update["max_subtitle_duration"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= float(value) <= 30:
+                raise ValueError("subtitle.max_subtitle_duration 必须为 1–30 之间的数值")
 
 
 @dataclass
@@ -309,6 +360,7 @@ class Database:
 
     def get_config(self) -> dict[str, Any]:
         defaults = copy_default_config()
+        default_advanced = dict(defaults.get("whisper", {}).get("advanced", {}))
         with self.connect() as connection:
             rows = connection.execute(
                 """
@@ -324,16 +376,19 @@ class Database:
                 continue
             defaults.setdefault(row["group_name"], {})[row["key_name"]] = json.loads(row["value_json"])
         whisper_config = defaults.setdefault("whisper", {})
-        _migrate_whisper_config_dict(whisper_config)
+        _migrate_whisper_config_dict(whisper_config, default_advanced)
         if defaults.get("whisper", {}).get("device") == "auto":
             defaults["whisper"]["device"] = detect_device()
         defaults["meta"] = {"restart_required": restart_required}
         return defaults
 
     def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from .translation_cache import validate_translation_settings
+        validate_translation_settings(payload.get("translation") or {})
         updated_system_key = False
         with self.connect() as connection:
             current = self.get_config()
+            _validate_dialogue_settings(payload, current)
             now = utc_now()
             for group_name, group_values in payload.items():
                 if not isinstance(group_values, dict):
@@ -768,6 +823,7 @@ class Database:
                 missing = ", ".join(feasibility["missing"])
                 raise ValueError(f"中间文件缺失，无法继续执行: {missing}")
             resume_stage = str(feasibility.get("resume_stage", normalize_stage_name(task["stage"])))
+            migrate_legacy_translation_checkpoint(task)
         else:
             cleanup_intermediates(Path(task["file_path"]))
             cleanup_work_dir_intermediates(self._resolve_task_work_dir(task_id, task["config_snapshot"]))
@@ -917,6 +973,9 @@ class Database:
             ).fetchone()
             if not row:
                 return None
+            previous = self.get_task(int(row["id"]))
+            if previous and previous.get("config_snapshot"):
+                migrate_legacy_translation_checkpoint(previous)
             start_stage = "extract_audio" if row["stage"] == "queued" else normalize_stage_name(str(row["stage"]))
             cursor = connection.execute(
                 """
@@ -1031,8 +1090,9 @@ class Database:
             return cancelled
         retry_count = int(task["retry_count"])
         max_retries = int(task["max_retries"])
-        should_retry = retry_count < max_retries
-        retry_mode = "restart"
+        should_retry = (normalize_stage_name(stage) != "run_asr" and retry_count < max_retries
+                        and (details or {}).get("retryable") is not False)
+        retry_mode = str((task.get("config_snapshot") or {}).get("processing", {}).get("retry_mode", "restart"))
         failure_details: dict[str, Any] = dict(details or {})
         failure_details["will_retry"] = should_retry
         if should_retry and task["config_snapshot"]:

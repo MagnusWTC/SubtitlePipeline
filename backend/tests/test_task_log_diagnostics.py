@@ -202,6 +202,17 @@ class TaskLogDiagnosticsTests(unittest.TestCase):
         self.assertFalse(final_details["will_retry"])
         self.assertEqual(final_details["retry_mode"], "restart")
 
+    def test_asr_failure_is_not_retried_even_when_retry_budget_remains(self) -> None:
+        task = self._create_task(name="asr-no-retry", stage="run_asr")
+        worker = self._worker()
+        with patch.object(worker, "_process_claimed_task", side_effect=RuntimeError("ASR unavailable")):
+            self.assertTrue(worker.process_next_task())
+            self.assertFalse(worker.process_next_task())
+        failed = self.database.get_task(task["id"])
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["retry_count"], 0)
+        self.assertFalse(self.database.get_logs(task["id"], page=1, page_size=20).items[0]["details"]["will_retry"])
+
     def test_failure_diagnostics_redact_sensitive_and_large_payloads(self) -> None:
         self.database.update_config({"processing": {"max_retries": 0}})
         task = self._create_task(name="redaction")
