@@ -721,6 +721,88 @@ class HighPriorityAVOptimizationsTests(unittest.TestCase):
         # Third cue must NOT split off the 1-char trailing comma shard '来，'.
         self.assertIn("\n明天也一起去公园散步吧？来，\n", srt)
 
+    def test_atomic_write_falls_back_in_place_on_persistent_smb_permission_error(self) -> None:
+        from app.translation_cache import _atomic_write
+
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "translation_progress.json"
+            target.write_text('{"old": true}', encoding="utf-8")
+            with (
+                patch.object(Path, "replace", side_effect=PermissionError(13, "Permission denied")),
+                patch("app.translation_cache.time.sleep"),
+            ):
+                _atomic_write(target, {"updated": 123})
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"updated": 123})
+            self.assertEqual(list(Path(folder).glob("*.tmp")), [])
+
+    def test_checkpoint_concurrent_record_batch_is_thread_safe(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from app.translation_cache import TranslationCheckpoint
+
+        config = copy_default_config()["translation"]
+        segments = [{"text": f"line {idx}"} for idx in range(40)]
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "translation_progress.json"
+            checkpoint = TranslationCheckpoint(
+                target,
+                segments,
+                config,
+                lambda lang: f"prompt-{lang}",
+                lambda src, tr, lang: bool(tr),
+            )
+
+            def write_slice(start: int) -> None:
+                items = [(idx, f"译文{idx}") for idx in range(start, start + 5)]
+                checkpoint.record_batch("zh", items)
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(write_slice, range(0, 40, 5)))
+
+            persisted = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(len(persisted["languages"]["zh"]), 40)
+            for idx in range(40):
+                self.assertEqual(persisted["languages"]["zh"][str(idx)]["text"], f"译文{idx}")
+            self.assertEqual(list(Path(folder).glob("*.tmp")), [])
+
+    def test_translate_segments_flushes_checkpoint_per_batch_not_per_line(self) -> None:
+        from app.pipeline import TaskContext, translate_segments
+        from app.translation_cache import _atomic_write as real_atomic_write
+
+        config = copy_default_config()
+        config["translation"]["chunk_size"] = 12
+        config["translation"]["concurrency"] = 2
+        config["translation"]["skip_vocalization_llm"] = False
+        segments = [{"start": float(i), "end": float(i + 1), "text": f"hello line {i}"} for i in range(12)]
+
+        class _BatchProvider(LLMTranslationProvider):
+            def __init__(self) -> None:
+                self.max_requests_per_chunk = 4
+                self.max_split_depth = 2
+                self.transient_retries = 0
+                self.refusal_policy = "stop"
+
+            def _request_translation(self, prompt, user_content, cancel_token=None, **kwargs):
+                chunk = kwargs["chunk"]
+                return "\n".join(f"{line.index}|译文{line.index}" for line in chunk.main_segments)
+
+        write_calls = 0
+
+        def counting_atomic_write(path: Path, value: dict):
+            nonlocal write_calls
+            write_calls += 1
+            return real_atomic_write(path, value)
+
+        with tempfile.TemporaryDirectory() as folder:
+            context = TaskContext(1, str(Path(folder) / "video.mp4"), config, Path(folder) / "work")
+            with (
+                patch("app.pipeline.get_translation_provider", return_value=_BatchProvider()),
+                patch("app.translation_cache._atomic_write", side_effect=counting_atomic_write),
+            ):
+                result = translate_segments(context, segments)
+        self.assertEqual(result["zh"], [f"译文{i}" for i in range(12)])
+        # 1 initial checkpoint.save() + 1 batched flush for the 12-line chunk (not 13 writes).
+        self.assertEqual(write_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

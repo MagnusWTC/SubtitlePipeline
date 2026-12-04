@@ -552,6 +552,7 @@ class ChunkedTranslator:
         on_chunk_complete=None,
         cancel_token: CancellationToken | None = None,
         on_line_complete=None,
+        on_batch_complete=None,
         cached_results: dict[str, dict[int, str]] | None = None,
         chunk_size: int = CHUNK_SIZE,
         max_source_chars: int = 0,
@@ -567,6 +568,7 @@ class ChunkedTranslator:
         self.on_chunk_complete = on_chunk_complete
         self.cancel_token = cancel_token
         self.on_line_complete = on_line_complete
+        self.on_batch_complete = on_batch_complete
         self.cached_results = cached_results if cached_results is not None else {}
         self.chunk_size = chunk_size
         self.max_source_chars = max_source_chars
@@ -590,12 +592,15 @@ class ChunkedTranslator:
             return []
         cached = self.cached_results.setdefault(target_language, {})
         if self.skip_vocalization_llm:
+            local_batch: list[tuple[int, str]] = []
             for index, segment in enumerate(segments):
                 if index in cached:
                     continue
                 local_vocal = translate_vocalization_locally(str(segment["text"]), target_language)
                 if local_vocal is not None:
-                    self._record_line(target_language, index, local_vocal)
+                    local_batch.append((index, local_vocal))
+            if local_batch:
+                self._record_batch(target_language, local_batch)
         merged: list[str | None] = [cached.get(index) for index in range(len(segments))]
         pending = []
         for chunk in chunks:
@@ -636,9 +641,11 @@ class ChunkedTranslator:
                     except Exception as exc:
                         raise _pipeline_error_from(exc) from exc
                     else:
+                        chunk_batch: list[tuple[int, str]] = []
                         for position, line in enumerate(chunk.main_segments):
                             merged[line.index] = translated_lines[position]
-                            self._record_line(target_language, line.index, translated_lines[position])
+                            chunk_batch.append((line.index, translated_lines[position]))
+                        self._record_batch(target_language, chunk_batch)
                         if self.on_chunk_complete is not None:
                             self.on_chunk_complete()
             if rate_limited:
@@ -659,13 +666,26 @@ class ChunkedTranslator:
         return completed
 
     def _record_line(self, language: str, index: int, text: str) -> None:
+        self._record_batch(language, [(index, text)])
+
+    def _record_batch(self, language: str, items: list[tuple[int, str]]) -> None:
+        if not items:
+            return
+        changed: list[tuple[int, str]] = []
         with self._cache_lock:
             cached = self.cached_results.setdefault(language, {})
-            if cached.get(index) == text:
-                return
-            cached[index] = text
-        if self.on_line_complete is not None:
-            self.on_line_complete(language, index, text)
+            for index, text in items:
+                if cached.get(index) == text:
+                    continue
+                cached[index] = text
+                changed.append((index, text))
+        if not changed:
+            return
+        if self.on_batch_complete is not None:
+            self.on_batch_complete(language, changed)
+        elif self.on_line_complete is not None:
+            for index, text in changed:
+                self.on_line_complete(language, index, text)
 
     def _wait_for_rate_limit_backoff(self, seconds: float) -> None:
         if self.cancel_token is not None:
@@ -690,7 +710,7 @@ class ChunkedTranslator:
                 self.content_type,
                 self.custom_prompt,
                 self.cancel_token,
-                on_line_complete=lambda index, text: self._record_line(target_language, index, text),
+                on_batch_complete=lambda batch: self._record_batch(target_language, batch),
             )
         else:
             result = self.provider.translate_batch([line.text for line in missing], target_language)
@@ -701,8 +721,7 @@ class ChunkedTranslator:
             target_language,
             allow_source_fallback=self.allow_source_fallback,
         )
-        for line, translated in zip(missing, result):
-            self._record_line(target_language, line.index, translated)
+        self._record_batch(target_language, [(line.index, translated) for line, translated in zip(missing, result)])
         with self._cache_lock:
             cached = self.cached_results[target_language]
             return [cached[line.index] for line in chunk.main_segments]
@@ -748,6 +767,7 @@ class LLMTranslationProvider(TranslationProvider):
         custom_prompt: str,
         cancel_token: CancellationToken | None = None,
         on_line_complete=None,
+        on_batch_complete=None,
     ) -> list[str]:
         _raise_if_cancelled(cancel_token, "translate")
         if not chunk.main_segments:
@@ -766,15 +786,22 @@ class LLMTranslationProvider(TranslationProvider):
         source_lines = chunk.context_before + chunk.main_segments + chunk.context_after
         last_details: dict[str, Any] = {}
 
-        def record_result(line: ChunkLine, text: str) -> None:
-            results[line.index] = text
-            if on_line_complete is not None:
-                on_line_complete(line.index, text)
+        def record_batch(batch_items: list[tuple[ChunkLine, str]]) -> None:
+            if not batch_items:
+                return
+            for line, text in batch_items:
+                results[line.index] = text
+                if on_line_complete is not None:
+                    on_line_complete(line.index, text)
+            if on_batch_complete is not None:
+                on_batch_complete([(line.index, text) for line, text in batch_items])
 
         def handle_isolated_refusal(lines_to_handle: list[ChunkLine]) -> None:
+            batch_items: list[tuple[ChunkLine, str]] = []
             for line in lines_to_handle:
                 logger.warning("单句触发内容审查（index=%s），已保留原文继续", line.index)
-                record_result(line, line.text)
+                batch_items.append((line, line.text))
+            record_batch(batch_items)
 
         def stop(message: str, details: dict[str, Any] | None = None, code: str | None = None) -> None:
             pending_ids = [line.index for line in chunk.main_segments if line.index not in results]
@@ -851,13 +878,15 @@ class LLMTranslationProvider(TranslationProvider):
                     content = "\n".join(output_lines[:-1])
                 parsed = parse_numbered_lines_ordered(content, [line.index for line in remaining])
                 accepted = []
+                accepted_pairs: list[tuple[ChunkLine, str]] = []
                 for line in remaining:
                     translated = parsed.matched.get(line.index)
                     if not translation_line_is_valid(line.text, translated, target_language):
                         break
                     translated = compress_repetitions(translated.strip())
-                    record_result(line, translated)
+                    accepted_pairs.append((line, translated))
                     accepted.append(line)
+                record_batch(accepted_pairs)
                 remaining = remaining[len(accepted):]
                 if not remaining:
                     return
@@ -1171,7 +1200,14 @@ def _run_ffmpeg(
         raise
     result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
     if result.returncode != 0:
-        raise PipelineError(result.stderr.strip() or failure_message)
+        stderr_lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
+        # Skip leading FFmpeg build banner lines if present and keep the actual error tail.
+        error_lines = [
+            line for line in stderr_lines
+            if not line.startswith(("ffmpeg version ", "built with ", "configuration:", "lib"))
+        ]
+        summary = "\n".join((error_lines or stderr_lines)[-6:]).strip()
+        raise PipelineError(summary or failure_message)
     return result
 
 
@@ -1187,6 +1223,9 @@ def extract_audio(context: TaskContext, cancel_token: CancellationToken | None =
         raise PipelineError("ffmpeg 未安装，无法执行真实音频提取")
     command = [
         ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
         "-y",
         "-i",
         str(source_path),
@@ -1556,11 +1595,10 @@ def translate_segments(
         lambda lang: build_translation_prompt(lang, content_type, custom_prompt, has_speaker_tags=has_speakers),
         lambda src, tr, lang: translation_line_is_valid(src, tr, lang, allow_source_fallback=allow_source_fallback),
     )
-    cached = checkpoint.cached
+    cached = {lang: dict(lines) for lang, lines in checkpoint.cached.items()}
 
-    def on_line_complete(language: str, index: int, text: str) -> None:
-        with progress_lock:
-            checkpoint.record(language, index, text)
+    def on_batch_complete(language: str, items: list[tuple[int, str]]) -> None:
+        checkpoint.record_batch(language, items)
 
     checkpoint.save()
 
@@ -1578,7 +1616,7 @@ def translate_segments(
         custom_prompt,
         on_chunk_complete,
         cancel_token,
-        on_line_complete=on_line_complete,
+        on_batch_complete=on_batch_complete,
         cached_results=cached,
         chunk_size=chunk_size,
         max_source_chars=max_source_chars,
@@ -1987,7 +2025,7 @@ def mux_subtitle(
     translations = load_translations(context) if context.config_snapshot["translation"]["enabled"] else {}
     for track in build_subtitle_tracks(context, translations):
         expected_languages[str(track["path"])] = _sanitize_language_code(str(track["language"]))
-    command = [ffmpeg_path, "-y", "-i", str(source_path)]
+    command = [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source_path)]
     for subtitle_path in subtitle_paths:
         command.extend(["-i", subtitle_path])
     command.extend(["-map", "0:v", "-map", "0:a"])

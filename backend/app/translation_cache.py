@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import threading
+import time
+import uuid
 from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .llm.providers import SUPPORTED_LLM_TYPES, normalize_llm_type
 
@@ -48,14 +52,36 @@ def _read(path: Path) -> dict[str, Any]:
 
 def _atomic_write(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    serialized = json.dumps(value, ensure_ascii=False, indent=2)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+    replaced = False
+    try:
+        temporary.write_text(serialized, encoding="utf-8")
+        # SMB/CIFS shares can transiently return EACCES (PermissionError) when renaming over
+        # a file briefly held open by a concurrent reader (e.g. resume-check polling or NAS oplock).
+        for attempt in range(5):
+            try:
+                temporary.replace(path)
+                replaced = True
+                return
+            except PermissionError:
+                if attempt < 4:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+        # Fallback: write in-place so translation progress is not lost on persistent SMB lock contention.
+        path.write_text(serialized, encoding="utf-8")
+    finally:
+        if not replaced:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
 
 
 class TranslationCheckpoint:
     def __init__(self, path: Path, segments: list[dict[str, Any]], config: dict[str, Any],
                  prompt: Callable[[str], str], validate: Callable[[str, Any, str], bool], *, preserve: bool = True):
+        self._lock = threading.RLock()
         self.path = path
         self.archive_dir = path.parent / "translation_cache"
         self.segments = segments
@@ -118,16 +144,39 @@ class TranslationCheckpoint:
             self.progress["languages"][language] = fresh
 
     def save(self) -> None:
-        _atomic_write(self.path, self.progress)
+        with self._lock:
+            _atomic_write(self.path, self.progress)
 
     def record(self, language: str, index: int, text: str) -> None:
-        self.cached[language][index] = text
-        self.progress["languages"][language][str(index)] = {"status": "translated", "text": text,
-            "source_hash": digest(str(self.segments[index]["text"]))}
-        self.save()
+        self.record_batch(language, [(index, text)])
+
+    def record_batch(self, language: str, items: Iterable[tuple[int, str]]) -> int:
+        with self._lock:
+            language_cache = self.cached.setdefault(language, {})
+            language_progress = self.progress["languages"].setdefault(language, {})
+            updated = 0
+            for index, text in items:
+                key = str(index)
+                existing = language_progress.get(key)
+                if (language_cache.get(index) == text
+                        and isinstance(existing, dict)
+                        and existing.get("status") == "translated"
+                        and existing.get("text") == text):
+                    continue
+                language_cache[index] = text
+                language_progress[key] = {
+                    "status": "translated",
+                    "text": text,
+                    "source_hash": digest(str(self.segments[index]["text"])),
+                }
+                updated += 1
+            if updated:
+                _atomic_write(self.path, self.progress)
+            return updated
 
     def fail_pending(self, language: str) -> None:
-        for record in self.progress["languages"][language].values():
-            if record["status"] != "translated":
-                record["status"] = "failed"
-        self.save()
+        with self._lock:
+            for record in self.progress["languages"][language].values():
+                if record["status"] != "translated":
+                    record["status"] = "failed"
+            _atomic_write(self.path, self.progress)
